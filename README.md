@@ -2,16 +2,19 @@
 
 `data.csv` 不納入 Git。首次使用請執行 `python test.py` 下載資料，或將已有的 `data.csv` 放在專案根目錄；已存在的檔案會保留。
 
-已有 `data.csv` 時，在 IDE 直接執行或從終端機依序啟動：
+已有 `data.csv` 時，先開啟 `eda.ipynb`，選擇已安裝 `requirements.txt` 套件的 Python kernel，再由上到下執行儲存格或選擇 Run All。圖表和統計表會顯示在 Notebook，並儲存於 `outputs/eda/`。
+
+接著依序執行以下腳本。
 
 ```bash
-python eda.py
 python preprocessing.py
 python model_LogisticRegression.py
+python model_LightGBM.py
+python model_BiGRU.py
 python evaluation.py
 ```
 
-`eda.py` 和 `preprocessing.py` 可獨立執行。`test.py` 是選用的資料下載工具，只有直接執行才會下載，已存在的 `data.csv` 會保留。依賴套件列在 `requirements.txt`。本次只靜態檢查原始碼和資料契約，尚未以完整資料驗證執行結果或模型分數。
+`eda.ipynb` 和 `preprocessing.py` 可獨立執行。Notebook 內含依主題分開的說明與程式儲存格，資料處理共用 `preprocessing.py`。`test.py` 是選用的資料下載工具，只有直接執行才會下載，已存在的 `data.csv` 會保留。依賴套件列在 `requirements.txt`，其中 `ipykernel` 提供 Notebook 的 Python kernel。本次只靜態檢查原始碼和資料契約，Notebook 儲存格尚未執行。
 
 ## 資料與模型輸入
 
@@ -43,7 +46,7 @@ python evaluation.py
 
 固定 checkpoint、保留全部序列和簡單分段，適合本專案的比較成本與可解釋性。分段內能看上下文，各段之間無直接注意力，平均也可能弱化只出現在某處的關鍵訊息。tokenizer 本身仍可能含未知字元或正規化。性能是否最好要用 development 驗證，先看長度分組的結果。長文件比較研究也指出，較複雜方法的表現會隨資料集變動。 [Park et al., ACL 2022](https://aclanthology.org/2022.acl-short.79/)
 
-`preprocessing.py` 只在 `data/processed/` 寫出六個完整、未切分的 `<模型名稱>_data.csv`，分別為 `LogisticRegression`、`LightGBM`、`BiGRU`、`Transformer`、`DistilBERT`、`DeBERTaV3`。六份 CSV 的原始列與順序一致。預訓練 tokenizer 依需要使用套件快取，資料夾內沒有額外的 tokenizer 檔案。全部資料檔產生後才替換同名 CSV。其他五個模型的訓練腳本由隊友撰寫。
+`preprocessing.py` 只在 `data/processed/` 寫出六個完整、未切分的 `<模型名稱>_data.csv`，分別為 `LogisticRegression`、`LightGBM`、`BiGRU`、`Transformer`、`DistilBERT`、`DeBERTaV3`。六份 CSV 的原始列與順序一致。預訓練 tokenizer 依需要使用套件快取，資料夾內沒有額外的 tokenizer 檔案。全部資料檔產生後才替換同名 CSV。Bonnie 的三個訓練檔已提供，Jesse 負責的 Transformer、DistilBERT、DeBERTaV3 訓練檔由隊友撰寫。
 
 ## 模型腳本怎麼接資料
 
@@ -58,6 +61,26 @@ python evaluation.py
 
 `neural_batch_inputs` 回傳 NumPy 陣列，訓練腳本將它們送到模型所在的裝置。BiGRU 每題對應一個序列；三個分段模型用 `chunk_row` 把各段的模型輸出合併回該題，再與同一列的 `tabular` 合併。這一步需要模型實際算出的向量。
 
+Bonnie 的 BiGRU 訓練檔使用 `prepare_gru_training(training)` 取得當折的數值轉換器及訓練資料，再以 `GRUData(validation, features)` 取得驗證資料。這些資料處理都在 `preprocessing.py` 實作。為了讀完極長提問，`GRUData` 會將 CSV 的完整 UTF-8 編碼切成最多 510 個內容代號的小段，保留完整字元，並檢查全部代號能還原原始提問。各段由同一個雙向 GRU 讀取，再依內容長度加權平均成每題一個向量，接上模型屬性分類。每段都有自己的前後文，段與段之間的順序和跨段依賴會在平均時弱化。
+
+GRU 每批最多 32 題，通常限制在 8192 個補齊後的位置；單題超過時仍會讀完全部段。每次只送最多 16 段進入 GRU，超長批次在反向傳播時重算段內中間結果以節省記憶體。這項設定增加運算時間。CUDA 可用時使用 GPU，其他環境使用 CPU，Mac 預設也使用 CPU。實際訓練時間尚未測量。
+
+## Bonnie 的訓練與調參
+
+三支腳本各自讀取同名模型 CSV、執行共同的四折時間 CV，並在自身檔案內進行調參及驗證分析。程式直接執行即可，所有預設值已寫在腳本內。
+
+| 腳本 | 候選參數 | 固定預設與最後重訓 |
+| --- | --- | --- |
+| `model_LogisticRegression.py` | `C` 為 0.1、1、10；類別權重為無或 balanced，共六組。 | saga，最多 1500 次迭代，tol=0.001；選定參數後使用完整 development 重訓。 |
+| `model_LightGBM.py` | 每棵樹最多 15、31、63 個葉節點；類別權重為無或 balanced，共六組。 | learning rate=0.05，最多 600 棵樹；validation log loss 連續 40 次未改善就停止。最終樹數取選中設定四折最佳樹數的中位數後向上取整。 |
+| `model_BiGRU.py` | 每個方向的 hidden size 為 64 或 128；類別權重為無或 balanced，共四組。 | 64 維 embedding、單層雙向 GRU、64 維分類隱藏層、dropout=0.3、AdamW、learning rate=0.001、weight decay=0.0001、gradient clipping=1。最多 12 epochs，validation macro-F1 連續 3 epochs 未改善就停止，macro-F1 相同時比較 log loss。最終 epoch 數取選中設定四折最佳 epoch 的中位數後向上取整。 |
+
+三個模型皆以各折 macro-F1 的平均選模，平均相同時選較低 log loss，再選較小模型。LightGBM 和 BiGRU 最後都重新初始化，使用完整 development 訓練固定的樹數或 epoch 數。test 僅在參數固定後產生預測。
+
+每支腳本在 `outputs/<模型名稱>_training/` 產生調參表與圖、validation 混淆矩陣、ROC／PR 曲線、校準和分組報告，並儲存最終模型。LightGBM 與 BiGRU 另有學習曲線；LightGBM 有特徵重要性，LR 有數值屬性的係數。這些是選模所使用的 validation 結果，最終 test 成績由 `evaluation.py` 統一產生。
+
+BiGRU 的模型參數存在 `BiGRU.pt`，訓練資料估計出的數值轉換器存在 `BiGRU_features.joblib`。兩者需要一起使用。LR 和 LightGBM 的 `.joblib` 檔各自同時包含模型和轉換器。所有輸出依模型存入固定路徑，成功重跑後覆蓋該模型前次結果。
+
 ## 時間切分與資料洩漏控制
 
 `final_test_split` 統一用於 EDA、模型訓練與評估。以清理後的原始樣本數 N 計算 `k = ceil(0.20 × N)`。按 `(timestamp, row_id)` 排序後，取最後 k 筆的第一筆時間 T。所有 `timestamp >= T` 的樣本都屬於 test。同時間戳整組保留，實際 test 筆數可能略多於 k。切分摘要記錄 T、目標與實際筆數，以及群組排除數。
@@ -71,7 +94,7 @@ python evaluation.py
 
 ## 模型輸出與最終評估
 
-LR 在固定的 `outputs/LogisticRegression_training/` 寫入調參表和圖、validation 的混淆矩陣、校準與分組圖表、係數和模型檔。重跑成功後覆蓋本模型的上次輸出，不另建時間戳目錄。CV 文字轉換共用重複 prompt 的 TF-IDF 結果，validation 只暫存統計需要的欄位。
+Bonnie 的三個模型各自將訓練與 validation 分析寫入固定的 `outputs/<模型名稱>_training/`。重跑成功後覆蓋本模型的上次輸出。傳統模型的 CV 文字轉換共用重複 prompt 的 TF-IDF 結果，validation 只暫存統計需要的欄位。
 
 所有模型輸出 `predictions/<模型名稱>_prediction.csv`，**只有 `y_pred,y_test`**。每列對應 `final_test_split` 回傳的一筆原始 test，依回傳順序寫出。
 
@@ -81,7 +104,7 @@ y_pred,y_test
 2,1
 ```
 
-為了保留 proposal 的 log loss，LR 另外輸出獨立的 `LogisticRegression_probabilities.csv`，欄位為 `p_a,p_b,p_tie`，順序與兩欄 prediction 相同。其他模型可選擇提供同名格式的機率檔。提供機率檔時，每列機率最高的類別須與 `y_pred` 一致。沒有機率檔時，該模型的 log loss 顯示為空。
+為了保留 proposal 的 log loss，三個訓練檔會各自另外輸出獨立的 `<模型名稱>_probabilities.csv`，欄位為 `p_a,p_b,p_tie`，順序與兩欄 prediction 相同。其他模型可提供同名格式的機率檔。提供機率檔時，每列機率最高的類別須與 `y_pred` 一致。沒有機率檔時，該模型的 log loss 顯示為空。
 
 `evaluation.py` 重建共同 test 並逐一驗證 prediction 的欄位、筆數、類別及 `y_test` 順序。只靠兩欄無法識別恰巧有相同真實標籤的列是否互換。各模型應依同一函式產生的順序直接輸出，保持 DataLoader 不 shuffle。
 

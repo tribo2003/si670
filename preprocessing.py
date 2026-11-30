@@ -839,6 +839,90 @@ def utc_week_start(timestamps):
     return timestamps.dt.tz_localize(None).dt.to_period("W-SUN").dt.start_time.dt.tz_localize("UTC")
 
 
+class GRUData:
+    """Read the BiGRU CSV's complete byte IDs and make memory-sized training batches.
+
+    Repeated prompts share their encoded arrays. Chunk boundaries keep UTF-8
+    characters intact. Each original vote retains one target and one tabular row.
+    """
+    def __init__(self, frame, features):
+        self.targets = frame.label.to_numpy(dtype=np.int64)
+        self.tabular = features.transform(frame).toarray().astype(np.float32)
+        self.positions, encoded = pd.factorize(frame.input_ids)
+        prompts = frame.prompt.iloc[np.flatnonzero(~frame.input_ids.duplicated())].tolist()
+        self.chunks = []
+        for serialized, prompt in zip(encoded, prompts, strict=True):
+            ids = json.loads(serialized)
+            if (len(ids) < 2 or ids[0] != 1 or ids[-1] != 2 or
+                    any(type(token) is not int or not 3 <= token <= 258 for token in ids[1:-1])):
+                raise ValueError("Rebuild BiGRU_data.csv with the fixed UTF-8 encoding")
+            content = np.asarray(ids[1:-1], dtype=np.uint16)
+            if bytes(int(token) - 3 for token in content) != prompt.encode("utf-8"):
+                raise ValueError("BiGRU input_ids do not reconstruct the complete prompt")
+            chunks, start = [], 0
+            while start < len(content):
+                end = min(start + 510, len(content))
+                while end < len(content) and 128 <= int(content[end]) - 3 <= 191:
+                    end -= 1
+                chunks.append(np.concatenate(([1], content[start:end], [2])).astype(np.uint16))
+                start = end
+            self.chunks.append(chunks or [np.asarray([1, 2], dtype=np.uint16)])
+        chunk_counts = np.asarray([len(chunks) for chunks in self.chunks])
+        self.batch_cost = chunk_counts[self.positions] * 512
+
+    def batches(self, shuffle=False, seed=670):
+        """Keep at most 32 votes and roughly 8192 padded token positions per batch."""
+        order = np.arange(len(self.targets))
+        if shuffle:
+            np.random.default_rng(seed).shuffle(order)
+        batch, cost = [], 0
+        for position in order:
+            if batch and (cost + self.batch_cost[position] > 8192 or len(batch) == 32):
+                yield np.asarray(batch)
+                batch, cost = [], 0
+            batch.append(position)
+            cost += self.batch_cost[position]
+        if batch:
+            yield np.asarray(batch)
+
+    def chunk_batches(self, positions):
+        """Yield at most 16 complete chunks at once, including all parts of long votes."""
+        chunks, rows = [], []
+        for row, position in enumerate(positions):
+            for chunk in self.chunks[self.positions[position]]:
+                chunks.append(chunk)
+                rows.append(row)
+                if len(chunks) == 16:
+                    yield self.pad_chunks(chunks, rows)
+                    chunks, rows = [], []
+        if chunks:
+            yield self.pad_chunks(chunks, rows)
+
+    @staticmethod
+    def pad_chunks(chunks, rows):
+        lengths = np.asarray([len(chunk) for chunk in chunks], dtype=np.int64)
+        ids = np.zeros((len(chunks), int(lengths.max())), dtype=np.int64)
+        for i, chunk in enumerate(chunks):
+            ids[i, :len(chunk)] = chunk
+        return ids, lengths, np.asarray(rows), np.maximum(lengths - 2, 1).astype(np.float32)
+
+
+def prepare_gru_training(training):
+    """Estimate scales on original fold training, then augment its candidate sides."""
+    features = FoldTabularPreprocessor(scale=True).fit(training)
+    columns = ["row_id", "label", "prompt", "input_ids", *NUMERIC_FEATURES,
+               *CATEGORICAL_FEATURES, *fixed_indicator_names()]
+    augmented = swap_sides(training[columns])
+    return features, GRUData(augmented, features)
+
+
+def balanced_class_weights(targets):
+    counts = np.bincount(targets, minlength=len(LABELS))
+    if (counts == 0).any():
+        raise ValueError("Training data must contain all three classes")
+    return (len(targets) / (len(LABELS) * counts)).astype(np.float32)
+
+
 def temporal_validation_folds(development):
     """Yield four expanding weekly folds, dropping training groups seen in validation."""
     week = utc_week_start(development.timestamp)
