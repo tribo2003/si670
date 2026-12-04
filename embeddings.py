@@ -13,7 +13,7 @@ import torch
 from transformers import AutoModel, AutoTokenizer
 
 from common import DATA_DIR, load_split, pretrained_path
-from neural_common import pick_device
+from finalProject.neural_common import pick_device
 
 CHECKPOINT = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
